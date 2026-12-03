@@ -3,7 +3,7 @@ Portfolio Manager Agent for TradingAgents.
 Synthesizes analyst dossiers, debate resolutions, and risk guardrails into final consensus decisions.
 """
 
-from typing import Dict, Any, Tuple
+from typing import Dict, Any
 
 
 class PortfolioManager:
@@ -58,7 +58,6 @@ class PortfolioManager:
         conviction_score = int(round(max(5.0, min(95.0, raw_conviction))))
 
         # 3. Dynamic Target Price Synthesis
-        # Anchor between Wall Street mean and Bull/Bear targets weighted by conviction
         bull_target = current_price * 1.20
         bear_target = current_price * 0.88
         for d in debate:
@@ -70,14 +69,17 @@ class PortfolioManager:
         bull_weight = conviction_score / 100.0
         bear_weight = 1.0 - bull_weight
         blended_target = (bull_target * bull_weight) + (bear_target * bear_weight)
-        
-        # Pull toward wall street consensus slightly
+
         final_target_price = round((blended_target * 0.70) + (wall_st_target * 0.30), 2)
         target_upside_pct = round(((final_target_price - current_price) / current_price) * 100, 1)
 
         # 4. Risk and Stop Loss Integration
         stop_loss = risk.get("stop_loss", round(current_price * 0.92, 2))
-        position_size_pct = risk.get("position_size_pct", 10.0)
+        stop_loss_pct = risk.get(
+            "stop_loss_pct",
+            round(((stop_loss - current_price) / current_price) * 100, 1) if current_price else -8.0,
+        )
+        risk_parity_size_pct = risk.get("position_size_pct", 10.0)
         risk_tier = risk.get("risk_tier", "MEDIUM RISK")
 
         # 5. Final Institutional Verdict
@@ -102,25 +104,49 @@ class PortfolioManager:
             badge = "🟡 HOLD"
             color = "#F57F17"
 
+        # Align recommended long allocation & execution mandate with verdict
+        if "SELL" in verdict:
+            position_size_pct = 0.0
+            mandate_text = (
+                f"Avoid new long entries; trim or exit existing exposure (risk-parity cap would be "
+                f"{risk_parity_size_pct}%). Protect downside with a strict stop at **${stop_loss:,.2f}**."
+            )
+        elif verdict == "HOLD":
+            position_size_pct = round(risk_parity_size_pct * 0.5, 1)
+            mandate_text = (
+                f"Maintain existing exposure (capped at **{position_size_pct}%** portfolio weight) with a "
+                f"protective stop at **${stop_loss:,.2f}** while awaiting a clearer fundamental or technical catalyst."
+            )
+        else:
+            position_size_pct = risk_parity_size_pct
+            mandate_text = (
+                f"Initiate / rebalance long allocation to **{position_size_pct}%** with strict stop-loss "
+                f"adherence at **${stop_loss:,.2f}** to maintain downside skew discipline."
+            )
+
+        # Count actual debate rounds (each round has Bull + Bear turns)
+        num_rounds = max((int(t.get("round", 1)) for t in debate), default=0)
+        round_label = f"{num_rounds}-round" if num_rounds else "0-round"
+
         # 6. Executive Narrative Synthesis
         direction = "Upside" if target_upside_pct >= 0 else "Downside"
         executive_summary = f"""### 🏛️ Executive Investment Committee Verdict: **{verdict}** (`{conviction_score}/100 Conviction`)
 
-**Asset:** `{ticker}` ({name}) | **Current Market Price:** `${current_price}`
+**Asset:** `{ticker}` ({name}) | **Current Market Price:** `${current_price:,.2f}`
 
 #### 🎯 Strategic Directive & Trade Structure
 - **Verdict Action:** `{badge}`
-- **Price Target (12M):** **${final_target_price}** ({abs(target_upside_pct)}% implied {direction})
-- **Stop Loss Guardrail:** **${stop_loss}** ({abs(round(((stop_loss-current_price)/current_price)*100, 1))}% max risk exit)
-- **Recommended Portfolio Size:** **{position_size_pct}%** (Risk-Parity Adjusted)
+- **Price Target (12M):** **${final_target_price:,.2f}** ({abs(target_upside_pct)}% implied {direction})
+- **Stop Loss Guardrail:** **${stop_loss:,.2f}** ({abs(stop_loss_pct)}% max risk exit)
+- **Recommended Long Allocation:** **{position_size_pct}%** (Risk-Parity Adjusted)
 - **Risk Classification:** `{risk_tier}`
 
 #### 🔬 Committee Synthesis & Debate Resolution
-The committee completed a {len(debate)}-round dialectical debate between Bull and Bear researchers.
+The committee completed a {round_label} dialectical debate between Bull and Bear researchers.
 The **Fundamental Pillar** shows `{fund.get('health_grade', 'B')}` tier solvency with **{fund.get('score', 60)}/100** composite score.
 **Technical Momentum** is positioned at **{tech.get('score', 60)}/100** ({tech.get('trend_bias', 'NEUTRAL')}), while **Sentiment & Media Scan** scores **{sent.get('score', 58)}/100**.
 
-*Execution Mandate:* Initiate / rebalance allocation to **{position_size_pct}%** with strict stop-loss adherence at **${stop_loss}** to maintain downside skew discipline.
+*Execution Mandate:* {mandate_text}
 """
 
         return {
@@ -133,6 +159,7 @@ The **Fundamental Pillar** shows `{fund.get('health_grade', 'B')}` tier solvency
             "target_price": final_target_price,
             "target_upside_pct": target_upside_pct,
             "stop_loss": stop_loss,
+            "stop_loss_pct": stop_loss_pct,
             "position_size_pct": position_size_pct,
             "risk_tier": risk_tier,
             "radar_scores": radar_scores,

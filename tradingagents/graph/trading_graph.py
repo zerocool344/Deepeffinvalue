@@ -5,7 +5,7 @@ Supports dual-mode execution (Live LLMs + High-Fidelity Deterministic Quant Engi
 
 from typing import Dict, Any, Tuple, Optional
 import copy
-from datetime import datetime
+from datetime import datetime, timezone
 
 from ..default_config import DEFAULT_CONFIG
 from ..data.provider import FinancialDataProvider
@@ -55,20 +55,25 @@ class TradingAgentsGraph:
 
         clean_ticker = ticker.strip().upper()
         if not trade_date:
-            trade_date = datetime.utcnow().strftime("%Y-%m-%d")
+            trade_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
         # 1. Ingestion Phase: Fetch Market, Fundamentals, Technicals, and News
         raw_data = self.provider.get_stock_data(
             clean_ticker,
-            period=effective_config.get("history_period", "1y")
+            period=effective_config.get("history_period", "1y"),
+            allow_synthetic_fallback=effective_config.get("allow_synthetic_fallback", True),
+            resolve_query=effective_config.get("resolve_query", True),
         )
 
+        resolved_ticker = raw_data.get("profile", {}).get("ticker", clean_ticker)
+
         state: Dict[str, Any] = {
-            "ticker": clean_ticker,
+            "ticker": resolved_ticker,
             "trade_date": trade_date,
             "profile": raw_data.get("profile", {}),
             "history": raw_data.get("history"),
             "news": raw_data.get("news", []),
+            "data_quality": raw_data.get("data_quality", {}),
             "fundamentals": {},
             "technicals": {},
             "sentiment": {},
@@ -140,18 +145,16 @@ class TradingAgentsGraph:
         # 5. Portfolio Manager Synthesis & Executive Consensus Phase
         decision = self.portfolio_manager.synthesize_decision(state)
 
-        # Optional LLM Enhancement Hook (Seamless fallback if no API key or provider not heuristic)
+        # Optional LLM Enhancement Hook
         llm_provider = effective_config.get("llm_provider", "heuristic")
         api_key = effective_config.get("api_key")
 
         if llm_provider in ["openai", "anthropic", "gemini", "ollama"] and (api_key or llm_provider == "ollama"):
             try:
-                # Attempt lightweight LLM executive summary enrichment
                 enhanced_summary = self._try_llm_enhancement(state, decision, effective_config)
                 if enhanced_summary:
                     decision["executive_summary"] = enhanced_summary
             except Exception:
-                # Gracefully retain the deterministic quant executive summary
                 pass
 
         return state, decision
@@ -165,5 +168,4 @@ class TradingAgentsGraph:
         """
         Optional hook for live LLM API calls if dependencies and keys are active.
         """
-        # When running in test or offline environment, return None to use quant synthesis
         return None

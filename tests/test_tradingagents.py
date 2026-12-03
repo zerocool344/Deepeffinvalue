@@ -328,3 +328,60 @@ def test_multi_ticker_propagation_consistency(ticker):
     assert decision["conviction_score"] >= 0
     assert decision["stop_loss"] < state["technicals"]["current_price"]
     assert len(decision["radar_scores"]) == 5
+
+
+# ============================================================================
+# Tier 4: Recent IPO, Strict Lookup & Verdict Consistency Regression Tests
+# ============================================================================
+
+def test_recent_ipo_preserves_live_history():
+    """Verify tickers with <20 trading days (e.g. recent IPOs like ANT) are NOT overwritten with synthetic history."""
+    from tradingagents.data.provider import TickerNotFoundError
+
+    provider = FinancialDataProvider()
+    data = provider.get_stock_data("ANT", allow_synthetic_fallback=False)
+
+    assert data["profile"]["ticker"] == "ANT"
+    assert data["data_quality"]["is_fallback"] is False
+    assert data["data_quality"]["source"] == "Yahoo Finance Live"
+    assert 50.0 <= data["technicals"]["current_price"] <= 200.0  # Real post-IPO range, not fake $279+
+
+
+def test_invalid_ticker_raises_when_fallback_disabled():
+    """Verify invalid tickers raise TickerNotFoundError when allow_synthetic_fallback=False."""
+    from tradingagents.data.provider import TickerNotFoundError
+
+    provider = FinancialDataProvider()
+    with pytest.raises(TickerNotFoundError):
+        provider.get_stock_data("ZZZZFAKE99999", allow_synthetic_fallback=False)
+
+
+def test_company_name_and_multiword_resolution():
+    """Verify multi-word input like 'ANTHROPIC PBC ANT' resolves to 'ANT'."""
+    provider = FinancialDataProvider()
+    resolved = provider.resolve_ticker("ANTHROPIC PBC ANT")
+    assert resolved == "ANT"
+
+
+def test_pm_stop_loss_pct_rounds_and_sell_sizing():
+    """Verify PortfolioManager exposes stop_loss_pct, counts debate rounds accurately, and sets 0% long sizing on SELL."""
+    pm = PortfolioManager()
+    mock_state = {
+        "profile": {"ticker": "TEST", "name": "Test Corp", "target_mean_price": 75.0},
+        "fundamentals": {"score": 25.0, "valuation_score": 20.0, "health_grade": "F", "metrics": {}},
+        "technicals": {"score": 30.0, "current_price": 100.0, "trend_bias": "BEARISH", "levels": {"support": 90.0}},
+        "sentiment": {"score": 30.0},
+        "debate": [
+            {"round": 1, "speaker": "Bull Researcher", "upside_target_price": 110.0},
+            {"round": 1, "speaker": "Bear Researcher", "downside_target_price": 75.0},
+            {"round": 2, "speaker": "Bull Researcher", "upside_target_price": 110.0},
+            {"round": 2, "speaker": "Bear Researcher", "downside_target_price": 75.0},
+        ],
+        "risk": {"stop_loss": 93.6, "stop_loss_pct": -6.4, "position_size_pct": 18.6, "risk_tier": "EXTREME RISK", "risk_quality_score": 25.0},
+    }
+    decision = pm.synthesize_decision(mock_state)
+    assert decision["verdict"] in ("SELL", "STRONG SELL")
+    assert decision["stop_loss_pct"] == -6.4
+    assert decision["position_size_pct"] == 0.0
+    assert "2-round dialectical debate" in decision["executive_summary"]
+    assert "Initiate / rebalance" not in decision["executive_summary"]

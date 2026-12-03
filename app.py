@@ -155,6 +155,10 @@ st.markdown("""
     
     /* Tab styling - steel blue underline on active */
     .stTabs [data-baseweb="tab-list"] { gap: 8px; border-bottom: 2px solid #E2E8F0; }
+    @media (max-width: 768px) {
+        .stTabs [data-baseweb="tab-list"] { flex-wrap: wrap; gap: 4px; }
+        .stTabs [data-baseweb="tab"] { padding: 8px 12px; font-size: 0.82rem; }
+    }
     .stTabs [data-baseweb="tab"] {
         background-color: transparent;
         color: #64748B;
@@ -415,7 +419,7 @@ def run_composite_screener(universe, finnhub_key=""):
 
 
 @st.cache_data(ttl=595, show_spinner=False)
-def run_screener(watchlist):
+def run_screener(watchlist, finnhub_key=""):
     results = []
 
     for i, ticker_sym in enumerate(watchlist):
@@ -424,15 +428,21 @@ def run_screener(watchlist):
             snap = get_quote_snapshot(ticker_sym)
             name = snap["name"]
             current_price = snap["price"]
+            prev_close = snap.get("previous_close")
+            day_move = (
+                round(((current_price - prev_close) / prev_close) * 100, 2)
+                if prev_close and current_price and prev_close > 0
+                else None
+            )
 
-            # Fundamentals: analyst target / consensus / valuation. Yahoo's
-            # quoteSummary is currently 401-gated, so this may come back empty.
+            # Fundamentals: try yfinance first, then Finnhub fallback if key provided.
             info = get_fundamentals(ticker_sym)
-            target_price = info.get("targetMeanPrice")
-            rec_key = info.get("recommendationKey", "N/A")
+            fh_info = get_finnhub_fundamentals(ticker_sym, finnhub_key) if finnhub_key else {}
+            target_price = info.get("targetMeanPrice") or fh_info.get("targetMeanPrice")
+            rec_key = info.get("recommendationKey") or fh_info.get("recommendationKey") or "N/A"
             
             # Format recommendation string
-            consensus = rec_key.replace("_", " ").title() if rec_key != "none" else "N/A"
+            consensus = rec_key.replace("_", " ").title() if rec_key and rec_key.lower() != "none" else "N/A"
             
             # Calculate Upside
             upside = None
@@ -443,23 +453,21 @@ def run_screener(watchlist):
             ev = info.get("enterpriseValue")
             net_income = info.get("netIncomeToCommon")
             market_cap = info.get("marketCap")
-            trailing_pe = info.get("trailingPE")
+            trailing_pe = info.get("trailingPE") or fh_info.get("trailingPE")
             
             true_pe = None
             if isinstance(ev, (int, float)) and ev > 0:
                 if isinstance(net_income, (int, float)) and net_income > 0:
                     true_pe = round(ev / net_income, 2)
                 elif isinstance(market_cap, (int, float)) and isinstance(trailing_pe, (int, float)) and trailing_pe > 0:
-                    # Implied earnings from market cap and trailing PE
                     implied_earnings = market_cap / trailing_pe
                     if implied_earnings > 0:
                         true_pe = round(ev / implied_earnings, 2)
+            elif isinstance(trailing_pe, (int, float)) and trailing_pe > 0:
+                true_pe = round(trailing_pe, 2)
 
-            # Determine List Placement (NEAR vs FAR vs NEUTRAL)
-            # FAR = High upside (e.g. > 25%), NEAR = Moderate upside (e.g. 10-25%)
-            # This is a dynamic rule set based on upside. When analyst targets
-            # are unavailable (Yahoo 401), classify on live price action instead.
-            list_placement = "NEUTRAL"
+            # Determine List Placement (NEAR vs FAR vs WATCH)
+            list_placement = "WATCH (Low Upside)"
             if upside is not None:
                 if upside > 25.0:
                     list_placement = "FAR (Deep Value)"
@@ -467,36 +475,34 @@ def run_screener(watchlist):
                     list_placement = "NEAR (Growth/Value)"
                 else:
                     list_placement = "WATCH (Low Upside)"
-            else:
-                prev_close = snap.get("previous_close")
-                if prev_close and current_price and prev_close > 0:
-                    day_move = ((current_price - prev_close) / prev_close) * 100
-                    list_placement = "WATCH (Low Upside)" if day_move >= 0 else "NEAR (Growth/Value)"
+            elif day_move is not None:
+                list_placement = "WATCH (Low Upside)" if day_move >= 0 else "NEAR (Growth/Value)"
                     
             results.append({
                 "Ticker": ticker_sym,
                 "Name": name,
                 "List": list_placement,
-                "Current Price": f"${current_price}" if current_price else "N/A",
-                "Target Price": f"${target_price}" if target_price else "N/A",
+                "Current Price": f"${current_price:,.2f}" if current_price else "N/A",
+                "Day %": f"{day_move:+.2f}%" if day_move is not None else "N/A",
+                "Target Price": f"${target_price:,.2f}" if target_price else "N/A",
                 "Consensus": consensus,
                 "Upside %": upside if upside is not None else 0.0,
                 "True P/E": true_pe if true_pe is not None else "N/A",
                 "Thesis": (
-                    f"Dynamic rating: {consensus}. Target: {target_price}"
+                    f"Consensus: {consensus} • Target: ${target_price:,.2f}"
                     if target_price
-                    else "Live price from Yahoo. Analyst targets temporarily unavailable."
+                    else (f"Live Yahoo quote ({day_move:+.2f}% today). Add Finnhub key in Screener for targets." if day_move is not None else "Live Yahoo quote.")
                 ),
                 "Risk": "Market volatility, execution risk."
             })
             
         except Exception as e:
-            # Handle SSL or rate limit errors gracefully
             results.append({
                 "Ticker": ticker_sym,
                 "Name": "Data Fetch Error",
                 "List": "ERROR",
                 "Current Price": "N/A",
+                "Day %": "N/A",
                 "Target Price": "N/A",
                 "Consensus": "N/A",
                 "Upside %": 0.0,
@@ -505,8 +511,7 @@ def run_screener(watchlist):
                 "Risk": str(e)
             })
             
-        # Update progress
-        time.sleep(0.1) # Small delay to respect rate limits
+        time.sleep(0.1)
         
     out = pd.DataFrame(results)
     try:
@@ -619,8 +624,9 @@ def get_pelosi_trades():
         return pd.DataFrame()
 
 # Run the screener (will use cache unless refreshed)
+_active_finnhub_key = (st.session_state.get("finnhub_key_input") or "").strip()
 with st.spinner("Running Live Market Screener..."):
-    df = run_screener(WATCHLIST)
+    df = run_screener(WATCHLIST, _active_finnhub_key)
 
 # If any ticker failed to fetch, don't keep the failed result in cache -
 # evict it so the next rerun (auto-refresh or interaction) retries.
@@ -670,7 +676,7 @@ st.markdown(f"""
         <div style="display: flex; align-items: center; gap: 10px;">
             <span style="background: #3B82A0; color: #FFFFFF; font-weight: 700; font-size: 0.75rem; 
                          padding: 3px 10px; border-radius: 20px; letter-spacing: 0.5px;">BUILT BY ZEROCOOL</span>
-            <span style="color: #94A3B8; font-size: 0.78rem;">v2.0 • Multi-Agent Edition</span>
+            <span style="color: #94A3B8; font-size: 0.78rem;">v2.1 • Live Data & Multi-Agent Edition</span>
         </div>
         <div style="color: #64748B; font-size: 0.78rem;">
             🕐 Data refreshed: <strong style="color: #334155;">{st.session_state["last_refreshed"]}</strong>
@@ -707,27 +713,57 @@ with tab1:
 ---
 *With a Finnhub key added on the 🎯 Screener tab, two more factors join the Composite: **Value** (cheapness vs. earnings) and **Quality** (return on equity). See the 🎯 Screener tab for the full ranked model.*
 """)
+            _has_any_targets = (df["Target Price"] != "N/A").any() if "Target Price" in df.columns else False
+            _overview_cols = ["Ticker", "Name", "Current Price", "Day %"]
+            if _has_any_targets:
+                _overview_cols += ["Target Price", "Consensus", "Upside %", "True P/E"]
+            for _fc in ["Composite", "Rank", "Momentum", "LowVol", "Trend"]:
+                if _fc in df.columns:
+                    _overview_cols.append(_fc)
+            if _has_any_targets:
+                _overview_cols.append("Thesis")
+
+            def _format_overview(sub_df):
+                cols = [c for c in _overview_cols if c in sub_df.columns]
+                out_df = sub_df.sort_values(_sort_col, ascending=False)[cols].reset_index(drop=True)
+                for c in ["Composite", "Momentum", "LowVol", "Trend"]:
+                    if c in out_df.columns:
+                        out_df[c] = out_df[c].map(lambda v: round(float(v), 1) if pd.notna(v) else None)
+                return out_df
+
+            if not _has_any_targets:
+                st.caption("ℹ️ Yahoo analyst targets are currently unavailable — displaying live quotes, daily move, and multi-factor scores. Add a free Finnhub key in **🎯 Screener** to unlock Target Price & Consensus columns.")
+
             st.subheader("NEAR | 1–2 Year Consensus (10% - 25% Upside)")
-            near_df = df[df['List'] == 'NEAR (Growth/Value)'].drop(columns=['List']).sort_values(_sort_col, ascending=False).reset_index(drop=True)
-            st.dataframe(near_df, use_container_width=True)
-        
+            near_df = _format_overview(df[df['List'] == 'NEAR (Growth/Value)'])
+            if near_df.empty:
+                st.info("No watchlist stocks currently sit in the NEAR bucket.")
+            else:
+                st.dataframe(near_df, use_container_width=True, hide_index=True)
+
             st.subheader("FAR | 2–5 Year Deep Value (>25% Upside)")
-            far_df = df[df['List'] == 'FAR (Deep Value)'].drop(columns=['List']).sort_values(_sort_col, ascending=False).reset_index(drop=True)
-            st.dataframe(far_df, use_container_width=True)
-            
+            far_df = _format_overview(df[df['List'] == 'FAR (Deep Value)'])
+            if far_df.empty:
+                st.info("No watchlist stocks currently meet the >25% analyst-target deep-value threshold.")
+            else:
+                st.dataframe(far_df, use_container_width=True, hide_index=True)
+
             st.subheader("WATCH | Low Upside / Overvalued (<10% Upside)")
-            watch_df = df[df['List'] == 'WATCH (Low Upside)'].drop(columns=['List']).sort_values(_sort_col, ascending=False).reset_index(drop=True)
-            st.dataframe(watch_df, use_container_width=True)
-            
+            watch_df = _format_overview(df[df['List'] == 'WATCH (Low Upside)'])
+            if watch_df.empty:
+                st.info("No watchlist stocks currently sit in the WATCH bucket.")
+            else:
+                st.dataframe(watch_df, use_container_width=True, hide_index=True)
+
             error_df = df[df['List'] == 'ERROR'].drop(columns=['List']).reset_index(drop=True)
             if not error_df.empty:
                 st.error("⚠️ The following assets failed to pull live data (Rate limited or invalid ticker):")
-                st.dataframe(error_df, use_container_width=True)
+                st.dataframe(error_df, use_container_width=True, hide_index=True)
         
 
     with side_col:
             st.subheader("🔍 Stock Lookup")
-            search_query = st.text_input("Search by Ticker or Name (e.g. MSFT or Apple)", "")
+            search_query = st.text_input("Search by Ticker or Name (e.g. ANT, MSFT, Anthropic)", "")
             
             if not search_query.strip():
                 filtered_df = pd.DataFrame()
@@ -738,10 +774,18 @@ with tab1:
                     df['Name'].str.contains(search_query, case=False)
                 ]
                 
-                # 2. If not found, try to fetch it live as a ticker symbol
+                # 2. If not found, resolve company name / ticker and fetch live
                 if filtered_df.empty:
-                    with st.spinner(f"Fetching live data for {search_query.upper()}..."):
-                        dynamic_df = run_screener([search_query.upper()])
+                    with st.spinner(f"Fetching live data for {search_query.strip()}..."):
+                        from tradingagents.data.provider import FinancialDataProvider
+                        lookup_sym = search_query.strip().upper()
+                        if " " in lookup_sym:
+                            lookup_sym = FinancialDataProvider().resolve_ticker(search_query) or lookup_sym
+                        dynamic_df = run_screener([lookup_sym], _active_finnhub_key)
+                        if (dynamic_df.empty or dynamic_df['List'].iloc[0] == 'ERROR') and " " not in search_query.strip():
+                            resolved = FinancialDataProvider().resolve_ticker(search_query)
+                            if resolved and resolved != lookup_sym:
+                                dynamic_df = run_screener([resolved], _active_finnhub_key)
                         if not dynamic_df.empty and dynamic_df['List'].iloc[0] != 'ERROR':
                             filtered_df = dynamic_df
                             
@@ -905,16 +949,26 @@ with tab_tradingagents:
     render_tradingagents_desk(WATCHLIST)
 
 with tab4:
-    st.subheader("🇺🇸 Nancy Pelosi Trade Tracker")
+    st.subheader("🏛️ Nancy Pelosi Trade Tracker")
     st.markdown("### ⚠️ DATA LAG NOTICE")
     st.warning("By law (The STOCK Act), members of Congress have up to 45 days to report their trades. The data below represents the most recent **publicly disclosed filings**, but it is not real-time to the day the trade was executed.")
     
-    with st.spinner("Scraping latest public disclosures..."):
+    with st.spinner("Loading latest public disclosures..."):
         pelosi_df = get_pelosi_trades()
         if not pelosi_df.empty:
-            st.dataframe(pelosi_df, use_container_width=True, hide_index=True)
+            st.dataframe(
+                pelosi_df.reset_index(drop=True),
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Ticker": st.column_config.TextColumn("Ticker", width="small"),
+                    "Action": st.column_config.TextColumn("Action", width="medium"),
+                    "Date Traded": st.column_config.TextColumn("Date Traded", width="medium"),
+                    "Size": st.column_config.TextColumn("Size", width="medium"),
+                },
+            )
         else:
-            st.error("Failed to scrape trades. The source website might be temporarily blocking automated requests.")
+            st.error("Failed to load disclosures. The data source might be temporarily unavailable.")
 
 with tab5:
     st.subheader("📈 ETF Performance Tracking")

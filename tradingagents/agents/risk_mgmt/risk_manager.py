@@ -31,14 +31,14 @@ class RiskManager:
         atr = tech.get("levels", {}).get("atr_14") or tech.get("atr_14", current_price * 0.02)
         beta = tech.get("beta", 1.0)
         support = tech.get("levels", {}).get("support") or tech.get("support_level", current_price * 0.92)
-        debt_to_eq = fund.get("metrics", {}).get("debt_to_equity", 50.0)
+        raw_debt = fund.get("metrics", {}).get("debt_to_equity")
+        debt_to_eq = float(raw_debt) if raw_debt is not None else 50.0
+        debt_display = f"{raw_debt}%" if raw_debt is not None else "N/A"
 
         # 1. Stop Loss Calculation (ATR & Support Based)
-        # Place stop ~2x ATR below price, but not above support and within 5% - 12% bounds
         atr_stop_distance = max(atr * 2.0, current_price * 0.05)
         raw_stop = current_price - atr_stop_distance
-        
-        # Check against support level
+
         if support < current_price:
             raw_stop = min(raw_stop, support * 0.99)
 
@@ -49,23 +49,20 @@ class RiskManager:
         stop_loss_pct = round(((stop_loss - current_price) / current_price) * 100, 1)
 
         # 2. Position Sizing (Volatility-Adjusted Risk Parity)
-        # Sizing scales inversely with volatility and Beta
         risk_per_unit = max(0.01, (current_price - stop_loss) / current_price)
         portfolio_risk_budget = 0.012  # Risk 1.2% of total portfolio equity on this trade
         raw_size = portfolio_risk_budget / risk_per_unit
 
-        # Scale by beta factor
         beta_scale = 1.0 / max(0.6, min(2.0, beta))
         adjusted_size = raw_size * beta_scale
 
-        # Clamp between min (2%) and max (20%)
         position_size_pct = round(max(self.min_position_size, min(self.max_position_size, adjusted_size)) * 100, 1)
 
         # 3. Risk Tier Classification
-        if beta > 1.8 or debt_to_eq > 200:
+        if beta > 1.8 or (raw_debt is not None and debt_to_eq > 200):
             risk_tier = "EXTREME RISK"
             risk_badge = "🔴 EXTREME"
-        elif beta > 1.3 or debt_to_eq > 120:
+        elif beta > 1.3 or (raw_debt is not None and debt_to_eq > 120):
             risk_tier = "HIGH RISK"
             risk_badge = "🟠 HIGH"
         elif beta < 0.9 and debt_to_eq < 80:
@@ -84,15 +81,15 @@ class RiskManager:
         risk_quality_score = round(max(10.0, min(95.0, base_risk_score)), 1)
 
         report_markdown = f"""### 🛡️ Risk Management Dossier: **{ticker}**
-**Risk Tier:** `{risk_tier}` | **Risk Quality Score:** `{risk_quality_score}/100` | **Recommended Size:** `{position_size_pct}%`
+**Risk Tier:** `{risk_tier}` | **Risk Quality Score:** `{risk_quality_score}/100` | **Risk-Parity Cap:** `{position_size_pct}%`
 
 #### Volatility & Risk Parameters
-- **Current Price:** `${current_price}`
-- **Dynamic Stop-Loss:** `${stop_loss}` (**{stop_loss_pct}%** from entry)
+- **Current Price:** `${current_price:,.2f}`
+- **Dynamic Stop-Loss:** `${stop_loss:,.2f}` (**{stop_loss_pct}%** from entry)
 - **ATR (14-Day):** `${atr:.2f}` (**{atr/current_price*100:.1f}%** daily volatility)
 - **Beta:** `{beta:.2f}` (Systematic market sensitivity)
-- **1-Month 95% VaR:** `${var_95_1m}` (**-{var_pct}%** tail risk)
-- **Solvency Burden:** Debt/Equity at **{debt_to_eq}%**
+- **1-Month 95% VaR:** `${var_95_1m:,.2f}` (**-{var_pct}%** tail risk)
+- **Solvency Burden:** Debt/Equity at **{debt_display}**
 """
 
         return {
